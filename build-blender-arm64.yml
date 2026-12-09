@@ -1,0 +1,236 @@
+name: build-blender-arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Blenderの安定版タグ (例: v5.3.1)"
+        required: true
+        default: "v5.3.1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blender-arm64-vps
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 360
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-blender-${{ runner.arch }}-${{ inputs.tag }}-${{ github.sha }}
+          restore-keys: |
+            ccache-blender-${{ runner.arch }}-${{ inputs.tag }}-
+            ccache-blender-${{ runner.arch }}-
+
+      - name: 依存パッケージとソース取得
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sudo apt-get update
+          sudo apt-get install -y build-essential git git-lfs cmake ninja-build ccache python3 \
+            libx11-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libgl-dev libegl-dev libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libdbus-1-dev libpulse-dev libjack-jackd2-dev libpipewire-0.3-dev
+          git lfs install
+          git clone --depth 1 --branch "$TAG" --single-branch \
+            https://projects.blender.org/blender/blender.git
+          cd blender
+          git config --local submodule.lib/linux_arm64.shallow true
+          make update
+          ccache --max-size=2G
+          df -h .
+
+      - name: ビルドと梱包
+        run: |
+          set -euo pipefail
+          cd blender
+          make full ninja ccache
+          cmake --build ../build_linux_full --target package_archive
+          cd ..
+          ARCHIVE=$(find build_linux_full/release -maxdepth 1 -type f \
+            -name 'blender-*.tar.xz' -print -quit)
+          test -n "$ARCHIVE"
+          cp "$ARCHIVE" "blender-${TAG#v}-aarch64.tar.xz"
+          sha256sum "blender-${TAG#v}-aarch64.tar.xz" \
+            > "blender-${TAG#v}-aarch64.tar.xz.sha256"
+          ccache --show-stats
+          rm -rf blender build_linux_full
+          df -h .
+
+      - name: 梱包済みアーカイブの動作確認
+        run: |
+          set -euo pipefail
+          TEST_DIR=$(mktemp -d)
+          tar -xJf "blender-${TAG#v}-aarch64.tar.xz" -C "$TEST_DIR"
+          LAUNCHER=$(find "$TEST_DIR" -maxdepth 2 -type f \
+            -name blender-launcher -print -quit)
+          test -n "$LAUNCHER"
+          export EXPECTED_VERSION="${TAG#v}"
+          "$LAUNCHER" --background --factory-startup --python-exit-code 1 \
+            --python-expr "import bpy, os, platform; assert bpy.app.version_string == os.environ['EXPECTED_VERSION']; assert platform.machine() == 'aarch64'; print('PACKAGE_TEST=PASS', bpy.app.version_string, platform.machine())"
+          rm -rf "$TEST_DIR"
+
+      - name: Releaseに公開（既存Releaseなら成果物を更新）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "blender-${TAG#v}-aarch64.tar.xz"
+            "blender-${TAG#v}-aarch64.tar.xz.sha256"
+          )
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber \
+              --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "Blender ${TAG#v} (aarch64)" \
+              --notes "Official source tag $TAG, built with Blender's precompiled lib-linux_arm64 using the full configuration."
+          fi
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || 'ubuntu' }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_HOST_KEY: ${{ secrets.VPS_HOST_KEY }}
+    steps:
+      - name: Release成果物を取得
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$TAG" --repo "${{ github.repository }}" \
+            --pattern "blender-${TAG#v}-aarch64.tar.xz*" --dir dist
+          ls -lh dist
+
+      - name: VPS用のSSH設定
+        run: |
+          set -euo pipefail
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9._-]+$ ]]
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]]
+          (( VPS_PORT >= 1 && VPS_PORT <= 65535 ))
+          [[ "$VPS_HOST_KEY" == ssh-ed25519\ * ]]
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/blender-vps-deploy"
+          chmod 600 "$HOME/.ssh/blender-vps-deploy"
+          if [[ "$VPS_PORT" == 22 ]]; then
+            KNOWN_HOST="$VPS_HOST"
+          else
+            KNOWN_HOST="[$VPS_HOST]:$VPS_PORT"
+          fi
+          printf '%s %s\n' "$KNOWN_HOST" "$VPS_HOST_KEY" > "$HOME/.ssh/known_hosts"
+          cat > "$HOME/.ssh/config" <<EOF
+          Host blender-vps
+            HostName $VPS_HOST
+            User $VPS_USER
+            Port $VPS_PORT
+            IdentityFile $HOME/.ssh/blender-vps-deploy
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $HOME/.ssh/known_hosts
+            ConnectTimeout 20
+          EOF
+          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+
+      - name: VPS接続とsudo権限を確認
+        run: ssh blender-vps 'sudo -n true && echo DEPLOY_SSH_OK'
+
+      - name: アーカイブをVPSへ転送
+        run: |
+          set -euo pipefail
+          scp \
+            "dist/blender-${TAG#v}-aarch64.tar.xz" \
+            "dist/blender-${TAG#v}-aarch64.tar.xz.sha256" \
+            blender-vps:/tmp/
+
+      - name: VPSへインストール
+        run: |
+          set -euo pipefail
+          ssh blender-vps "sudo -n bash -s -- '${TAG#v}'" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          VERSION="$1"
+          ARCHIVE="/tmp/blender-${VERSION}-aarch64.tar.xz"
+          CHECKSUM="${ARCHIVE}.sha256"
+          FINAL="/opt/blender-${VERSION}"
+          STAGE="/opt/.blender-${VERSION}.staging"
+          BACKUP="/opt/.blender-${VERSION}.previous"
+          PREVIOUS_CURRENT="$(readlink -f /opt/blender-current 2>/dev/null || true)"
+          if [[ -z "$PREVIOUS_CURRENT" && -e /usr/local/bin/blender ]]; then
+            PREVIOUS_CURRENT="$(readlink -f /usr/local/bin/blender)"
+            PREVIOUS_CURRENT="${PREVIOUS_CURRENT%/blender-launcher}"
+          fi
+
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd /tmp
+          sha256sum -c "$(basename "$CHECKSUM")"
+          rm -rf -- "$STAGE"
+          install -d -m 755 "$STAGE"
+          tar -xJf "$ARCHIVE" -C "$STAGE" --strip-components=1
+          chown -R root:root "$STAGE"
+          test -x "$STAGE/blender-launcher"
+          EXPECTED_VERSION="$VERSION" "$STAGE/blender-launcher" \
+            --background --factory-startup --python-exit-code 1 \
+            --python-expr "import bpy, os, platform; assert bpy.app.version_string == os.environ['EXPECTED_VERSION']; assert platform.machine() == 'aarch64'; print('VPS_STAGE_TEST=PASS')"
+
+          rm -rf -- "$BACKUP"
+          if [[ -d "$FINAL" ]]; then
+            mv "$FINAL" "$BACKUP"
+          fi
+          mv "$STAGE" "$FINAL"
+          ln -sfn "$FINAL" /opt/blender-current
+          ln -sfn /opt/blender-current/blender-launcher /usr/local/bin/blender
+          ln -sfn /opt/blender-current/blender.desktop /usr/share/applications/blender.desktop
+          install -d -m 755 \
+            /usr/share/icons/hicolor/scalable/apps \
+            /usr/share/icons/hicolor/symbolic/apps
+          ln -sfn /opt/blender-current/blender.svg \
+            /usr/share/icons/hicolor/scalable/apps/blender.svg
+          ln -sfn /opt/blender-current/blender-symbolic.svg \
+            /usr/share/icons/hicolor/symbolic/apps/blender-symbolic.svg
+
+          if [[ -d /home/ubuntu/Desktop ]]; then
+            cp /opt/blender-current/blender.desktop /home/ubuntu/Desktop/blender.desktop
+            chown ubuntu:ubuntu /home/ubuntu/Desktop/blender.desktop
+            chmod 755 /home/ubuntu/Desktop/blender.desktop
+          fi
+          update-desktop-database /usr/share/applications
+          gtk-update-icon-cache -f -t /usr/share/icons/hicolor
+
+          if ! runuser -u ubuntu -- env EXPECTED_VERSION="$VERSION" \
+            /usr/local/bin/blender --background --factory-startup --python-exit-code 1 \
+            --python-expr "import bpy, os, platform; assert bpy.app.version_string == os.environ['EXPECTED_VERSION']; assert platform.machine() == 'aarch64'; print('VPS_INSTALL_TEST=PASS')"; then
+            echo "Final test failed; restoring the previous installation." >&2
+            rm -rf -- "$FINAL"
+            if [[ -d "$BACKUP" ]]; then
+              mv "$BACKUP" "$FINAL"
+            fi
+            if [[ -n "$PREVIOUS_CURRENT" && -d "$PREVIOUS_CURRENT" ]]; then
+              ln -sfn "$PREVIOUS_CURRENT" /opt/blender-current
+            fi
+            exit 1
+          fi
+
+          rm -rf -- "$BACKUP"
+          rm -f -- "$ARCHIVE" "$CHECKSUM"
+          echo "VPS_DEPLOY=PASS $VERSION"
+          REMOTE_SCRIPT
