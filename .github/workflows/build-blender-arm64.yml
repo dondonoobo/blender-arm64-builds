@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           cd blender
-          make full ninja ccache
+          make full ninja ccache BUILD_CMAKE_ARGS="-DWITH_DOC_MANPAGE=OFF"
           cmake --build ../build_linux_full --target package_archive
           cd ..
           ARCHIVE=$(find build_linux_full/release -maxdepth 1 -type f \
