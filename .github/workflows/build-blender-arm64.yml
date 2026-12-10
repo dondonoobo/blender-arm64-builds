@@ -7,6 +7,9 @@ on:
         description: "Blenderの安定版タグ (例: v5.3.1)"
         required: true
         default: "v5.3.1"
+  schedule:
+    # 毎日 00:17 UTC（日本時間 09:17）に最新の安定版を確認
+    - cron: '17 0 * * *'
 
 permissions:
   contents: write
@@ -16,19 +19,66 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-version:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      build_required: ${{ steps.version.outputs.build_required }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: 対象バージョンを決定
+        id: version
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          STATE_FILE=.blender-deployed-version
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$MANUAL_TAG"
+            REQUIRED=true
+          else
+            TAG=$(git ls-remote --tags --refs \
+              https://projects.blender.org/blender/blender.git 'v*' \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V | tail -n 1)
+            DEPLOYED=""
+            if [[ -f "$STATE_FILE" ]]; then
+              DEPLOYED=$(<"$STATE_FILE")
+            fi
+            # 初回は現在デプロイ済みのバージョンを初期値とする
+            DEPLOYED="${DEPLOYED:-v5.3.1}"
+            if [[ "$TAG" == "$DEPLOYED" ]]; then
+              REQUIRED=false
+            else
+              REQUIRED=true
+            fi
+            echo "Latest stable tag: $TAG / deployed tag: $DEPLOYED"
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "Build required: $REQUIRED / tag: $TAG"
+          {
+            echo "tag=$TAG"
+            echo "build_required=$REQUIRED"
+          } >> "$GITHUB_OUTPUT"
+
   build:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.build_required == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 360
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: ${{ needs.resolve-version.outputs.tag }}
     steps:
       - uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/ccache
           save-always: true
-          key: ccache-blender-${{ runner.arch }}-${{ inputs.tag }}-${{ github.sha }}
+          key: ccache-blender-${{ runner.arch }}-${{ needs.resolve-version.outputs.tag }}-${{ github.sha }}
           restore-keys: |
-            ccache-blender-${{ runner.arch }}-${{ inputs.tag }}-
+            ccache-blender-${{ runner.arch }}-${{ needs.resolve-version.outputs.tag }}-
             ccache-blender-${{ runner.arch }}-
 
       - name: 依存パッケージとソース取得
@@ -53,6 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           cd blender
+          # CMake 4.5はBlender 5.3.1のman page用install(CODE ... DEPENDS)を受理しない
           make full ninja ccache BUILD_CMAKE_ARGS="-DWITH_DOC_MANPAGE=OFF"
           cmake --build ../build_linux_full --target package_archive
           cd ..
@@ -99,13 +150,13 @@ jobs:
           fi
 
   deploy:
-    needs: build
+    needs: [resolve-version, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: ${{ needs.resolve-version.outputs.tag }}
       VPS_HOST: ${{ secrets.VPS_HOST }}
       VPS_USER: ${{ secrets.VPS_USER || 'ubuntu' }}
       VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
@@ -115,10 +166,10 @@ jobs:
       - name: Tailscaleに接続
         uses: tailscale/github-action@v4.4.0
         with:
-            oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-            oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-            tags: tag:ci
-            ping: ${{ secrets.VPS_HOST }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ secrets.VPS_HOST }}
 
       - name: Release成果物を取得
         env:
@@ -239,7 +290,53 @@ jobs:
             exit 1
           fi
 
+          # 現在版と直前版だけを残す。同じ版の再デプロイ時は既存の直前版を維持する
+          if [[ "$PREVIOUS_CURRENT" != "$FINAL" && -d "$PREVIOUS_CURRENT" ]]; then
+            ln -sfn "$PREVIOUS_CURRENT" /opt/blender-previous
+          fi
+          KEEP_OLD="$(readlink -f /opt/blender-previous 2>/dev/null || true)"
+          for DIR in /opt/blender-*; do
+            [[ -d "$DIR" ]] || continue
+            [[ "$DIR" =~ ^/opt/blender-[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            [[ "$DIR" == "$FINAL" ]] && continue
+            if [[ -n "$KEEP_OLD" && "$DIR" == "$KEEP_OLD" ]]; then
+              continue
+            fi
+            rm -rf -- "$DIR"
+          done
+
           rm -rf -- "$BACKUP"
           rm -f -- "$ARCHIVE" "$CHECKSUM"
           echo "VPS_DEPLOY=PASS $VERSION"
           REMOTE_SCRIPT
+
+  record-version:
+    needs: [resolve-version, deploy]
+    if: needs.deploy.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: デプロイ成功版を記録
+        run: |
+          set -euo pipefail
+          STATE_FILE=.blender-deployed-version
+          CURRENT=""
+          if [[ -f "$STATE_FILE" ]]; then
+            CURRENT=$(<"$STATE_FILE")
+          fi
+          if [[ "$CURRENT" == "$TAG" ]]; then
+            echo "Deployed version is already recorded: $TAG"
+            exit 0
+          fi
+          printf '%s\n' "$TAG" > "$STATE_FILE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE_FILE"
+          git commit -m "Update deployed Blender version to ${TAG#v}"
+          git push
