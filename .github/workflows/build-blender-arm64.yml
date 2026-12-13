@@ -12,9 +12,10 @@ on:
         description: "Blenderの安定版タグ (例: v5.3.1)"
         required: true
         default: "v5.3.1"
-  schedule:
+  # schedule は外部の cron-job.org から叩くため不要
+  # schedule:
     # 毎時17分に最新の安定版を確認（更新がある場合だけビルド）
-    - cron: '17 * * * *'
+  # - cron: '17 * * * *'
 
 permissions:
   contents: write
